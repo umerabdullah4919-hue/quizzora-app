@@ -1,0 +1,1096 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { AnimatePresence, motion } from 'motion/react';
+import {
+  ArrowRight,
+  CheckCircle2,
+  Clock,
+  Flame,
+  Heart,
+  HelpCircle,
+  Play,
+  RotateCcw,
+  SkipForward,
+  Sparkles,
+  Trophy,
+  Volume2,
+  VolumeX,
+  XCircle,
+} from 'lucide-react';
+import {
+  ALL_QUESTIONS,
+  CATEGORIES,
+  getCategoryMeta,
+  QUESTIONS_BY_CATEGORY,
+} from '../data/categoriesIndex';
+import {
+  CategoryId,
+  Difficulty,
+  LeaderboardEntry,
+  PlayerProfile,
+  QuizMode,
+  QuizQuestion,
+} from '../types/quiz';
+import { soundEngine } from '../utils/soundEngine';
+import { CategoryIcon } from './CategoryIcon';
+import { CelebrationCanvas } from './CelebrationCanvas';
+import { PWAInstallButton } from './PWAInstallButton';
+
+type GameState = 'TITLE_MENU' | 'PLAYING' | 'ROUND_SUMMARY';
+
+interface AnsweredRecord {
+  question: QuizQuestion;
+  selectedIndex: number | null;
+  isCorrect: boolean;
+  pointsEarned: number;
+}
+
+interface QuizArenaProps {
+  selectedCategory: CategoryId | 'mixed';
+  onSelectCategory: (cat: CategoryId | 'mixed') => void;
+  profile: PlayerProfile;
+  onToggleSound: () => void;
+  onCompleteRun: (entry: LeaderboardEntry, correctIds: { categoryId: CategoryId; id: string }[]) => number;
+  onOpenSubjects: () => void;
+  onOpenLeaderboard: () => void;
+  autoStartSignal: number;
+}
+
+const MODE_CONFIG: Record<
+  QuizMode,
+  { label: string; count: number; secondsPerQuestion: number | null; totalBlitzSeconds: number | null; detail: string }
+> = {
+  standard: {
+    label: 'Standard 15',
+    count: 15,
+    secondsPerQuestion: 20,
+    totalBlitzSeconds: null,
+    detail: '15 questions · 20s per question',
+  },
+  blitz: {
+    label: 'Blitz 60s',
+    count: 50,
+    secondsPerQuestion: null,
+    totalBlitzSeconds: 60,
+    detail: 'Rapid-fire 60s total clock',
+  },
+  marathon: {
+    label: 'Marathon 40',
+    count: 40,
+    secondsPerQuestion: 22,
+    totalBlitzSeconds: null,
+    detail: '40 questions · Endurance run',
+  },
+  endless: {
+    label: 'Survival (3 Lives)',
+    count: 100,
+    secondsPerQuestion: 20,
+    totalBlitzSeconds: null,
+    detail: 'Keep going until 3 misses',
+  },
+};
+
+function shuffleArray<T>(items: T[]): T[] {
+  const copy = [...items];
+  for (let i = copy.length - 1; i > 0; i -= 1) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [copy[i], copy[j]] = [copy[j], copy[i]];
+  }
+  return copy;
+}
+
+const OPTION_LABELS = ['A', 'B', 'C', 'D'] as const;
+
+export function QuizArena({
+  selectedCategory,
+  onSelectCategory,
+  profile,
+  onToggleSound,
+  onCompleteRun,
+  onOpenSubjects,
+  onOpenLeaderboard,
+  autoStartSignal,
+}: QuizArenaProps) {
+  const [gameState, setGameState] = useState<GameState>('TITLE_MENU');
+  const [mode, setMode] = useState<QuizMode>('standard');
+  const [difficultyFilter, setDifficultyFilter] = useState<Difficulty | 'all'>('all');
+  const [trophyError, setTrophyError] = useState(false);
+
+  // Active gameplay state
+  const [deck, setDeck] = useState<QuizQuestion[]>([]);
+  const [currentIndex, setCurrentIndex] = useState(0);
+  const [selectedAnswer, setSelectedAnswer] = useState<number | null>(null);
+  const [isLocked, setIsLocked] = useState(false);
+  const [score, setScore] = useState(0);
+  const [lastPointsDelta, setLastPointsDelta] = useState<number | null>(null);
+  const [streak, setStreak] = useState(0);
+  const [bestStreak, setBestStreak] = useState(0);
+  const [lives, setLives] = useState(3);
+  const [timeLeft, setTimeLeft] = useState(20);
+  const [eliminatedOptions, setEliminatedOptions] = useState<number[]>([]);
+  const [fiftyFiftyLeft, setFiftyFiftyLeft] = useState(2);
+  const [skipsLeft, setSkipsLeft] = useState(2);
+  const [history, setHistory] = useState<AnsweredRecord[]>([]);
+  const [achievedRank, setAchievedRank] = useState<number | null>(null);
+  const [showMissedReview, setShowMissedReview] = useState(false);
+
+  const lastAutoStartRef = useRef(autoStartSignal);
+  const activeQuestion = deck[currentIndex];
+  const activeMeta = getCategoryMeta(selectedCategory);
+
+  const totalPoolCount = useMemo(() => {
+    const base = selectedCategory === 'mixed' ? ALL_QUESTIONS : QUESTIONS_BY_CATEGORY[selectedCategory];
+    if (difficultyFilter === 'all') return base.length;
+    return base.filter((q) => q.difficulty === difficultyFilter).length;
+  }, [selectedCategory, difficultyFilter]);
+
+  const finishRun = useCallback(
+    (finalHistory: AnsweredRecord[], finalScore: number, finalBestStreak: number) => {
+      const totalQ = finalHistory.length || 1;
+      const correctCount = finalHistory.filter((r) => r.isCorrect).length;
+      const accuracy = Math.round((correctCount / totalQ) * 100);
+      const catMeta = getCategoryMeta(selectedCategory);
+
+      const entry: LeaderboardEntry = {
+        id: `run-${Date.now()}`,
+        playerName: profile.name.trim() || 'Challenger',
+        avatarColor: profile.avatarColor,
+        categoryId: selectedCategory,
+        categoryLabel: selectedCategory === 'mixed' ? 'All-Subject Championship' : catMeta.title,
+        mode,
+        score: finalScore,
+        correctCount,
+        totalQuestions: totalQ,
+        accuracy,
+        bestStreak: finalBestStreak,
+        playedAt: new Date().toISOString(),
+        isCurrentUser: true,
+      };
+
+      const correctIds = finalHistory
+        .filter((r) => r.isCorrect)
+        .map((r) => ({ categoryId: r.question.categoryId, id: r.question.id }));
+
+      const rank = onCompleteRun(entry, correctIds);
+      setAchievedRank(rank);
+      setGameState('ROUND_SUMMARY');
+      if (accuracy >= 50) {
+        soundEngine.playVictory();
+      }
+    },
+    [mode, onCompleteRun, profile.avatarColor, profile.name, selectedCategory]
+  );
+
+  const startRound = useCallback(
+    (overrideCategory?: CategoryId | 'mixed', overrideMode?: QuizMode) => {
+      const cat = overrideCategory ?? selectedCategory;
+      const activeMode = overrideMode ?? mode;
+      const poolBase = cat === 'mixed' ? ALL_QUESTIONS : QUESTIONS_BY_CATEGORY[cat];
+      const filtered =
+        difficultyFilter === 'all'
+          ? poolBase
+          : poolBase.filter((q) => q.difficulty === difficultyFilter);
+
+      const cfg = MODE_CONFIG[activeMode];
+      const drawn = shuffleArray(filtered.length >= 10 ? filtered : poolBase).slice(0, cfg.count);
+
+      setDeck(drawn);
+      setCurrentIndex(0);
+      setSelectedAnswer(null);
+      setIsLocked(false);
+      setScore(0);
+      setLastPointsDelta(null);
+      setStreak(0);
+      setBestStreak(0);
+      setLives(3);
+      setEliminatedOptions([]);
+      setFiftyFiftyLeft(activeMode === 'marathon' ? 3 : 2);
+      setSkipsLeft(activeMode === 'marathon' ? 3 : 2);
+      setHistory([]);
+      setAchievedRank(null);
+      setShowMissedReview(false);
+      setTimeLeft(cfg.totalBlitzSeconds ?? cfg.secondsPerQuestion ?? 20);
+      setGameState('PLAYING');
+      soundEngine.playQuestionEnter();
+    },
+    [difficultyFilter, mode, selectedCategory]
+  );
+
+  // Triggered when user clicks Quick Play in TopNav or picks a Subject from Subjects view
+  useEffect(() => {
+    if (autoStartSignal !== lastAutoStartRef.current) {
+      lastAutoStartRef.current = autoStartSignal;
+      startRound();
+    }
+  }, [autoStartSignal, startRound]);
+
+  const handleSelectOption = useCallback(
+    (optionIdx: number | null) => {
+      if (isLocked || !activeQuestion || gameState !== 'PLAYING') return;
+
+      setIsLocked(true);
+      setSelectedAnswer(optionIdx);
+
+      const isCorrect = optionIdx === activeQuestion.answerIndex;
+      let pointsEarned = 0;
+
+      if (isCorrect) {
+        const nextStreak = streak + 1;
+        const difficultyBase =
+          activeQuestion.difficulty === 'hard'
+            ? 140
+            : activeQuestion.difficulty === 'medium'
+            ? 115
+            : 100;
+        const speedBonus = mode === 'blitz' ? 25 : Math.max(0, timeLeft * 3);
+        const streakMultiplier = 1 + Math.min(nextStreak - 1, 5) * 0.15;
+        pointsEarned = Math.round((difficultyBase + speedBonus) * streakMultiplier);
+
+        setScore((s) => s + pointsEarned);
+        setLastPointsDelta(pointsEarned);
+        setStreak(nextStreak);
+        setBestStreak((b) => Math.max(b, nextStreak));
+
+        if (nextStreak > 0 && nextStreak % 5 === 0) {
+          soundEngine.playStreakMilestone();
+        } else {
+          soundEngine.playCorrect(nextStreak);
+        }
+      } else {
+        setLastPointsDelta(0);
+        setStreak(0);
+        soundEngine.playWrong();
+        if (mode === 'endless') {
+          setLives((prev) => prev - 1);
+        }
+      }
+
+      const record: AnsweredRecord = {
+        question: activeQuestion,
+        selectedIndex: optionIdx,
+        isCorrect,
+        pointsEarned,
+      };
+
+      setHistory((prev) => [...prev, record]);
+    },
+    [activeQuestion, gameState, isLocked, mode, streak, timeLeft]
+  );
+
+  const handleNextQuestion = useCallback(() => {
+    if (gameState !== 'PLAYING') return;
+
+    // Check endless lives exhaustion
+    if (mode === 'endless' && lives <= 0) {
+      finishRun(history, score, bestStreak);
+      return;
+    }
+
+    if (currentIndex + 1 >= deck.length) {
+      finishRun(history, score, bestStreak);
+      return;
+    }
+
+    soundEngine.playQuestionEnter();
+    setCurrentIndex((i) => i + 1);
+    setSelectedAnswer(null);
+    setIsLocked(false);
+    setLastPointsDelta(null);
+    setEliminatedOptions([]);
+    if (mode !== 'blitz') {
+      setTimeLeft(MODE_CONFIG[mode].secondsPerQuestion ?? 20);
+    }
+  }, [bestStreak, currentIndex, deck.length, finishRun, gameState, history, lives, mode, score]);
+
+  const handleUseFiftyFifty = () => {
+    if (isLocked || fiftyFiftyLeft <= 0 || !activeQuestion || eliminatedOptions.length > 0) return;
+    soundEngine.playClick();
+    const wrongIndices = [0, 1, 2, 3].filter((i) => i !== activeQuestion.answerIndex);
+    const toRemove = shuffleArray(wrongIndices).slice(0, 2);
+    setEliminatedOptions(toRemove);
+    setFiftyFiftyLeft((c) => c - 1);
+  };
+
+  const handleSkipQuestion = () => {
+    if (isLocked || skipsLeft <= 0 || !activeQuestion) return;
+    soundEngine.playClick();
+    setSkipsLeft((c) => c - 1);
+    if (currentIndex + 1 >= deck.length) {
+      finishRun(history, score, bestStreak);
+      return;
+    }
+    setCurrentIndex((i) => i + 1);
+    setSelectedAnswer(null);
+    setIsLocked(false);
+    setLastPointsDelta(null);
+    setEliminatedOptions([]);
+    if (mode !== 'blitz') {
+      setTimeLeft(MODE_CONFIG[mode].secondsPerQuestion ?? 20);
+    }
+    soundEngine.playQuestionEnter();
+  };
+
+  // Timer countdown loop
+  useEffect(() => {
+    if (gameState !== 'PLAYING') return;
+    if (mode !== 'blitz' && isLocked) return;
+
+    const timer = window.setInterval(() => {
+      setTimeLeft((prev) => {
+        if (prev <= 1) {
+          window.clearInterval(timer);
+          if (mode === 'blitz') {
+            finishRun(history, score, bestStreak);
+          } else {
+            handleSelectOption(null);
+          }
+          return 0;
+        }
+        if (prev <= 6) {
+          soundEngine.playTick(true);
+        }
+        return prev - 1;
+      });
+    }, 1000);
+
+    return () => window.clearInterval(timer);
+  }, [bestStreak, finishRun, gameState, handleSelectOption, history, isLocked, mode, score]);
+
+  // Keyboard shortcuts during PLAYING (1-4 / A-D to answer, Enter/Space for next)
+  useEffect(() => {
+    if (gameState !== 'PLAYING') return;
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
+      const key = e.key.toLowerCase();
+
+      if (!isLocked) {
+        const map: Record<string, number> = {
+          '1': 0,
+          a: 0,
+          '2': 1,
+          b: 1,
+          '3': 2,
+          c: 2,
+          '4': 3,
+          d: 3,
+        };
+        if (key in map) {
+          const idx = map[key];
+          if (!eliminatedOptions.includes(idx)) {
+            e.preventDefault();
+            handleSelectOption(idx);
+          }
+        }
+      } else if (key === 'enter' || key === ' ') {
+        e.preventDefault();
+        handleNextQuestion();
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [eliminatedOptions, gameState, handleNextQuestion, handleSelectOption, isLocked]);
+
+  // Auto-advance slightly faster in Blitz mode once answered
+  useEffect(() => {
+    if (gameState !== 'PLAYING' || mode !== 'blitz' || !isLocked) return;
+    const t = window.setTimeout(() => {
+      handleNextQuestion();
+    }, 850);
+    return () => window.clearTimeout(t);
+  }, [gameState, handleNextQuestion, isLocked, mode]);
+
+  if (gameState === 'PLAYING' && activeQuestion) {
+    const qMeta = getCategoryMeta(activeQuestion.categoryId);
+    const maxSec =
+      mode === 'blitz'
+        ? MODE_CONFIG.blitz.totalBlitzSeconds ?? 60
+        : MODE_CONFIG[mode].secondsPerQuestion ?? 20;
+    const timerPercent = Math.max(0, Math.min(100, (timeLeft / maxSec) * 100));
+    const isUrgent = timeLeft <= 5;
+    const isLastStep =
+      (mode === 'endless' && lives <= 0) || currentIndex + 1 >= deck.length;
+
+    return (
+      <section className="mx-auto max-w-4xl px-4 py-6 sm:px-6 sm:py-8">
+        {/* Unobtrusive Top HUD */}
+        <div className="mb-6 flex flex-wrap items-center justify-between gap-4 border-b border-white/10 pb-4">
+          <div className="flex items-center gap-3 min-w-0">
+            <div className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border ${qMeta.accentBgClass} ${qMeta.accentBorderClass} ${qMeta.accentTextClass}`}>
+              <CategoryIcon categoryId={activeQuestion.categoryId} className="w-4 h-4" />
+            </div>
+            <div className="min-w-0">
+              <p className="truncate text-sm font-semibold text-white">{qMeta.title}</p>
+              <p className="text-xs text-slate-400 tabular-nums">
+                Question {currentIndex + 1} of {mode === 'blitz' ? '∞' : deck.length} ·{' '}
+                <span className="capitalize">{activeQuestion.difficulty}</span>
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-4 sm:gap-6">
+            {mode === 'endless' && (
+              <div className="flex items-center gap-1" aria-label={`Lives remaining: ${lives}`}>
+                {[0, 1, 2].map((idx) => (
+                  <Heart
+                    key={idx}
+                    className={`h-4 w-4 transition-transform ${
+                      idx < lives
+                        ? 'fill-rose-500 text-rose-500 scale-100'
+                        : 'text-slate-700 scale-90'
+                    }`}
+                  />
+                ))}
+              </div>
+            )}
+
+            <div className="flex items-center gap-1.5 text-sm font-semibold text-amber-300 tabular-nums">
+              <Flame className={`h-4 w-4 ${streak >= 3 ? 'text-amber-400' : 'text-slate-500'}`} />
+              <span>{streak}x</span>
+            </div>
+
+            <div className="relative flex items-center gap-2 font-mono text-base font-bold text-white tabular-nums">
+              <span>{score.toLocaleString()}</span>
+              <span className="text-xs font-normal text-slate-400">pts</span>
+              <AnimatePresence>
+                {lastPointsDelta !== null && lastPointsDelta > 0 && isLocked && (
+                  <motion.span
+                    key={`delta-${currentIndex}`}
+                    initial={{ opacity: 0, y: 8, scale: 0.9 }}
+                    animate={{ opacity: 1, y: -18, scale: 1 }}
+                    exit={{ opacity: 0, y: -28 }}
+                    transition={{ duration: 0.35 }}
+                    className="pointer-events-none absolute -top-2 right-0 font-mono text-xs font-bold text-emerald-400"
+                  >
+                    +{lastPointsDelta}
+                  </motion.span>
+                )}
+              </AnimatePresence>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => {
+                onToggleSound();
+              }}
+              aria-label={profile.soundEnabled ? 'Mute sound effects' : 'Enable sound effects'}
+              className="flex h-9 w-9 items-center justify-center rounded-lg border border-white/10 bg-[#121C2E] text-slate-300 transition-colors hover:border-white/25 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400"
+            >
+              {profile.soundEnabled ? <Volume2 className="h-4 w-4" /> : <VolumeX className="h-4 w-4" />}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                soundEngine.playClick();
+                setGameState('TITLE_MENU');
+              }}
+              className="rounded-lg border border-white/10 px-3 py-1.5 text-xs font-medium text-slate-300 transition-colors hover:border-white/25 hover:text-white whitespace-nowrap shrink-0"
+            >
+              Exit
+            </button>
+          </div>
+        </div>
+
+        {/* Countdown Bar */}
+        <div className="mb-6">
+          <div className="mb-2 flex items-center justify-between text-xs font-medium">
+            <span className={`flex items-center gap-1.5 tabular-nums ${isUrgent ? 'text-rose-400 font-semibold' : 'text-slate-400'}`}>
+              <Clock className="h-3.5 w-3.5" />
+              {mode === 'blitz' ? 'Blitz Clock' : 'Question Timer'}: {timeLeft}s
+            </span>
+            <span className="text-slate-400 tabular-nums">
+              {history.filter((h) => h.isCorrect).length} correct so far
+            </span>
+          </div>
+          <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-800">
+            <motion.div
+              className={`h-full transition-colors ${isUrgent ? 'bg-rose-500' : 'bg-amber-400'}`}
+              initial={false}
+              animate={{ scaleX: timerPercent / 100 }}
+              transition={{ duration: 0.3, ease: 'linear' }}
+              style={{ transformOrigin: 'left center' }}
+            />
+          </div>
+        </div>
+
+        {/* Kinetic Animated Question Card */}
+        <AnimatePresence mode="wait">
+          <motion.div
+            key={activeQuestion.id}
+            initial={{ opacity: 0, y: 18, scale: 0.985 }}
+            animate={{ opacity: 1, y: 0, scale: 1 }}
+            exit={{ opacity: 0, y: -14, scale: 0.985 }}
+            transition={{ duration: 0.24, ease: [0.16, 1, 0.3, 1] }}
+            className="rounded-2xl border border-white/10 bg-[#121C2E] p-6 sm:p-8"
+          >
+            <motion.h2
+              initial={{ opacity: 0, y: 8 }}
+              animate={{ opacity: 1, y: 0 }}
+              transition={{ duration: 0.22, delay: 0.04 }}
+              className="font-display text-xl font-semibold leading-snug text-white sm:text-2xl text-balance"
+            >
+              {activeQuestion.question}
+            </motion.h2>
+
+            {/* Staggered Answer Grid */}
+            <div className="mt-7 grid grid-cols-1 gap-3.5 sm:grid-cols-2">
+              {activeQuestion.options.map((optText, idx) => {
+                const isEliminated = eliminatedOptions.includes(idx);
+                const isSelected = selectedAnswer === idx;
+                const isTrueAnswer = idx === activeQuestion.answerIndex;
+
+                let stateClasses =
+                  'border-white/10 bg-[#0D1524] text-slate-100 hover:border-amber-400/50 hover:bg-[#162238]';
+                let labelBadgeClass = 'bg-white/5 text-slate-300 border-white/10';
+
+                if (isEliminated) {
+                  stateClasses = 'border-white/5 bg-[#0A111E]/60 text-slate-600 opacity-40 cursor-not-allowed';
+                } else if (isLocked) {
+                  if (isTrueAnswer) {
+                    stateClasses = 'border-emerald-500/70 bg-emerald-500/15 text-white';
+                    labelBadgeClass = 'bg-emerald-500 text-slate-950 border-emerald-400';
+                  } else if (isSelected && !isTrueAnswer) {
+                    stateClasses = 'border-rose-500/70 bg-rose-500/15 text-rose-100';
+                    labelBadgeClass = 'bg-rose-500 text-white border-rose-400';
+                  } else {
+                    stateClasses = 'border-white/5 bg-[#0D1524]/60 text-slate-400 opacity-65';
+                  }
+                }
+
+                const shouldShake = isLocked && isSelected && !isTrueAnswer;
+
+                return (
+                  <motion.button
+                    key={`${activeQuestion.id}-opt-${idx}`}
+                    type="button"
+                    disabled={isLocked || isEliminated}
+                    onClick={() => handleSelectOption(idx)}
+                    initial={{ opacity: 0, y: 12 }}
+                    animate={
+                      shouldShake
+                        ? { opacity: 1, y: 0, x: [0, -8, 8, -5, 5, 0] }
+                        : isLocked && isTrueAnswer
+                        ? { opacity: 1, y: 0, scale: [1, 1.02, 1] }
+                        : { opacity: 1, y: 0 }
+                    }
+                    transition={{
+                      duration: shouldShake ? 0.34 : 0.22,
+                      delay: isLocked ? 0 : 0.05 + idx * 0.045,
+                      ease: [0.16, 1, 0.3, 1],
+                    }}
+                    whileTap={!isLocked && !isEliminated ? { scale: 0.985 } : undefined}
+                    className={`group flex min-h-[60px] items-center justify-between gap-3 rounded-xl border px-4 py-3.5 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 ${stateClasses}`}
+                  >
+                    <div className="flex items-center gap-3.5 min-w-0">
+                      <span
+                        className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border font-mono text-xs font-bold transition-colors ${labelBadgeClass}`}
+                      >
+                        {OPTION_LABELS[idx]}
+                      </span>
+                      <span className="text-sm sm:text-base font-medium leading-snug">
+                        {optText}
+                      </span>
+                    </div>
+
+                    {isLocked && isTrueAnswer && (
+                      <span className="flex items-center gap-1 text-xs font-semibold text-emerald-400 shrink-0">
+                        <CheckCircle2 className="h-4 w-4" />
+                        Correct
+                      </span>
+                    )}
+                    {isLocked && isSelected && !isTrueAnswer && (
+                      <span className="flex items-center gap-1 text-xs font-semibold text-rose-400 shrink-0">
+                        <XCircle className="h-4 w-4" />
+                        Incorrect
+                      </span>
+                    )}
+                  </motion.button>
+                );
+              })}
+            </div>
+
+            {/* Lifelines Row */}
+            {!isLocked && (
+              <div className="mt-6 flex flex-wrap items-center justify-between gap-3 border-t border-white/10 pt-5">
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <button
+                    type="button"
+                    disabled={fiftyFiftyLeft <= 0 || eliminatedOptions.length > 0}
+                    onClick={handleUseFiftyFifty}
+                    className="flex items-center gap-2 rounded-lg border border-white/10 bg-[#0D1524] px-3.5 py-2 text-xs font-medium text-slate-200 transition-colors hover:border-amber-400/40 hover:text-white disabled:opacity-40 disabled:cursor-not-allowed whitespace-nowrap shrink-0"
+                  >
+                    <HelpCircle className="h-3.5 w-3.5 text-amber-400" />
+                    50/50 Hint ({fiftyFiftyLeft})
+                  </button>
+
+                  {mode !== 'blitz' && (
+                    <button
+                      type="button"
+                      disabled={skipsLeft <= 0}
+                      onClick={handleSkipQuestion}
+                      className="flex items-center gap-2 rounded-lg border border-white/10 bg-[#0D1524] px-3.5 py-2 text-xs font-medium text-slate-200 transition-colors hover:border-sky-400/40 hover:text-white disabled:opacity-40 disabled:cursor-not-allowed whitespace-nowrap shrink-0"
+                    >
+                      <SkipForward className="h-3.5 w-3.5 text-sky-400" />
+                      Skip ({skipsLeft})
+                    </button>
+                  )}
+                </div>
+
+                <p className="text-xs text-slate-500">
+                  Tip: Press keys A–D or 1–4 to answer fast
+                </p>
+              </div>
+            )}
+
+            {/* Animated Explanation & Next Drawer */}
+            <AnimatePresence>
+              {isLocked && (
+                <motion.div
+                  initial={{ opacity: 0, y: 10 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  exit={{ opacity: 0 }}
+                  transition={{ duration: 0.2 }}
+                  className="mt-6 border-t border-white/10 pt-5"
+                >
+                  <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-center">
+                    <div className="space-y-1">
+                      <p
+                        className={`text-xs font-semibold ${
+                          selectedAnswer === activeQuestion.answerIndex
+                            ? 'text-emerald-400'
+                            : selectedAnswer === null
+                            ? 'text-amber-300'
+                            : 'text-rose-400'
+                        }`}
+                      >
+                        {selectedAnswer === activeQuestion.answerIndex
+                          ? `Correct · +${lastPointsDelta ?? 0} points`
+                          : selectedAnswer === null
+                          ? `Time Up · Answer: ${activeQuestion.options[activeQuestion.answerIndex]}`
+                          : `Incorrect · Answer: ${activeQuestion.options[activeQuestion.answerIndex]}`}
+                      </p>
+                      <p className="text-sm text-slate-300 leading-relaxed max-w-2xl">
+                        {activeQuestion.explanation}
+                      </p>
+                    </div>
+
+                    {mode !== 'blitz' && (
+                      <button
+                        type="button"
+                        onClick={handleNextQuestion}
+                        className="flex items-center justify-center gap-2 rounded-xl bg-amber-500 px-5 py-3 text-sm font-semibold text-slate-950 transition-colors hover:bg-amber-400 whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-300"
+                      >
+                        {isLastStep ? 'Finish Round' : 'Next Question'}
+                        <ArrowRight className="h-4 w-4" />
+                      </button>
+                    )}
+                  </div>
+                </motion.div>
+              )}
+            </AnimatePresence>
+          </motion.div>
+        </AnimatePresence>
+      </section>
+    );
+  }
+
+  if (gameState === 'ROUND_SUMMARY') {
+    const totalAnswered = history.length;
+    const correctTotal = history.filter((h) => h.isCorrect).length;
+    const accuracy = totalAnswered > 0 ? Math.round((correctTotal / totalAnswered) * 100) : 0;
+    const missedQuestions = history.filter((h) => !h.isCorrect);
+
+    return (
+      <section className="mx-auto max-w-4xl px-4 py-8 sm:px-6 sm:py-12">
+        <CelebrationCanvas active={accuracy >= 50} />
+
+        <motion.div
+          initial={{ opacity: 0, y: 20, scale: 0.98 }}
+          animate={{ opacity: 1, y: 0, scale: 1 }}
+          transition={{ duration: 0.3, ease: [0.16, 1, 0.3, 1] }}
+          className="rounded-2xl border border-white/10 bg-[#121C2E] p-6 sm:p-10"
+        >
+          <div className="flex flex-col gap-6 sm:flex-row sm:items-center sm:justify-between border-b border-white/10 pb-8">
+            <div>
+              <p className="text-sm font-medium text-amber-300">
+                {activeMeta.title} · {MODE_CONFIG[mode].label}
+              </p>
+              <h2 className="mt-1 font-display text-3xl font-bold text-white sm:text-4xl">
+                {accuracy >= 85
+                  ? 'Mastery Achieved'
+                  : accuracy >= 60
+                  ? 'Strong Round Complete'
+                  : 'Round Complete'}
+              </h2>
+              <p className="mt-2 text-sm text-slate-300">
+                Saved to the leaderboard as <span className="font-semibold text-white">{profile.name}</span>
+                {achievedRank !== null && (
+                  <>
+                    {' '}
+                    · Ranked <span className="font-mono font-semibold text-amber-300">#{achievedRank}</span> overall
+                  </>
+                )}
+              </p>
+            </div>
+
+            <div className="flex flex-col items-start sm:items-end">
+              <span className="text-xs font-medium text-slate-400">Final Score</span>
+              <span className="font-mono text-4xl font-bold text-amber-400 tabular-nums">
+                {score.toLocaleString()}
+              </span>
+            </div>
+          </div>
+
+          {/* 4-Metric Strip */}
+          <div className="mt-8 grid grid-cols-2 gap-4 sm:grid-cols-4">
+            <div className="rounded-xl border border-white/10 bg-[#0D1524] p-4">
+              <p className="text-xs text-slate-400">Accuracy</p>
+              <p className="mt-1 font-mono text-2xl font-bold text-emerald-400 tabular-nums">{accuracy}%</p>
+            </div>
+            <div className="rounded-xl border border-white/10 bg-[#0D1524] p-4">
+              <p className="text-xs text-slate-400">Correct Answers</p>
+              <p className="mt-1 font-mono text-2xl font-bold text-white tabular-nums">
+                {correctTotal}/{totalAnswered}
+              </p>
+            </div>
+            <div className="rounded-xl border border-white/10 bg-[#0D1524] p-4">
+              <p className="text-xs text-slate-400">Best Streak</p>
+              <p className="mt-1 font-mono text-2xl font-bold text-amber-300 tabular-nums">{bestStreak}x</p>
+            </div>
+            <div className="rounded-xl border border-white/10 bg-[#0D1524] p-4">
+              <p className="text-xs text-slate-400">Leaderboard Rank</p>
+              <p className="mt-1 font-mono text-2xl font-bold text-sky-300 tabular-nums">
+                {achievedRank ? `#${achievedRank}` : '—'}
+              </p>
+            </div>
+          </div>
+
+          <div className="mt-8 flex flex-wrap items-center gap-3">
+            <button
+              type="button"
+              onClick={() => {
+                soundEngine.playClick();
+                startRound();
+              }}
+              className="flex items-center gap-2 rounded-xl bg-amber-500 px-5 py-3 text-sm font-semibold text-slate-950 transition-colors hover:bg-amber-400 whitespace-nowrap shrink-0"
+            >
+              <RotateCcw className="h-4 w-4" />
+              Play Again
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                soundEngine.playClick();
+                onOpenLeaderboard();
+              }}
+              className="flex items-center gap-2 rounded-xl border border-white/15 bg-[#0D1524] px-5 py-3 text-sm font-semibold text-white transition-colors hover:border-amber-400/50 whitespace-nowrap shrink-0"
+            >
+              <Trophy className="h-4 w-4 text-amber-400" />
+              View Leaderboard
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                soundEngine.playClick();
+                setGameState('TITLE_MENU');
+              }}
+              className="rounded-xl border border-white/10 px-5 py-3 text-sm font-medium text-slate-300 transition-colors hover:border-white/25 hover:text-white whitespace-nowrap shrink-0"
+            >
+              Change Subject
+            </button>
+          </div>
+
+          {/* Optional Missed Questions Review */}
+          {missedQuestions.length > 0 && (
+            <div className="mt-8 border-t border-white/10 pt-6">
+              <button
+                type="button"
+                onClick={() => {
+                  soundEngine.playClick();
+                  setShowMissedReview((s) => !s);
+                }}
+                className="text-sm font-semibold text-sky-300 hover:text-sky-200 transition-colors"
+              >
+                {showMissedReview ? 'Hide' : 'Review'} {missedQuestions.length} Missed Question
+                {missedQuestions.length > 1 ? 's' : ''}
+              </button>
+
+              {showMissedReview && (
+                <div className="mt-4 space-y-3">
+                  {missedQuestions.map((item) => (
+                    <div
+                      key={item.question.id}
+                      className="rounded-xl border border-white/10 bg-[#0D1524] p-4"
+                    >
+                      <p className="text-sm font-semibold text-white">{item.question.question}</p>
+                      <p className="mt-1.5 text-xs text-emerald-400">
+                        Correct answer: {item.question.options[item.question.answerIndex]}
+                        {item.selectedIndex !== null && (
+                          <span className="text-rose-400">
+                            {' '}
+                            · You chose: {item.question.options[item.selectedIndex]}
+                          </span>
+                        )}
+                      </p>
+                      <p className="mt-1 text-xs text-slate-400">{item.question.explanation}</p>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+        </motion.div>
+      </section>
+    );
+  }
+
+  // TITLE_MENU View
+  return (
+    <section className="mx-auto max-w-6xl px-4 py-8 sm:px-6 sm:py-10">
+      {/* 2-Column Hero Split with items-stretch */}
+      <div className="grid grid-cols-1 gap-8 lg:grid-cols-12 lg:items-stretch">
+        <div className="flex flex-col justify-between rounded-2xl border border-white/10 bg-[#121C2E] p-6 sm:p-9 lg:col-span-7">
+          <div>
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-3">
+                <img
+                  src="/pwa-192x192.png"
+                  alt="Quizzora App Icon"
+                  referrerPolicy="no-referrer"
+                  className="h-11 w-11 shrink-0 rounded-xl border border-amber-400/35 object-cover shadow-sm"
+                />
+                <div>
+                  <p className="text-xs font-semibold text-white">Quizzora Desktop & Mobile App</p>
+                  <p className="text-xs font-medium text-amber-300">
+                    1,726 Verified Questions · 8 Subjects · Sound & Motion Arena
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-2">
+                <PWAInstallButton compact />
+
+                <button
+                  type="button"
+                  onClick={onToggleSound}
+                  className="flex items-center gap-1.5 rounded-lg border border-white/10 bg-[#0D1524] px-3 py-1.5 text-xs font-medium text-slate-200 transition-colors hover:border-white/25 whitespace-nowrap shrink-0"
+                >
+                  {profile.soundEnabled ? (
+                    <>
+                      <Volume2 className="h-3.5 w-3.5 text-emerald-400" />
+                      Sound On
+                    </>
+                  ) : (
+                    <>
+                      <VolumeX className="h-3.5 w-3.5 text-slate-400" />
+                      Sound Off
+                    </>
+                  )}
+                </button>
+              </div>
+            </div>
+
+            <h1 className="mt-4 font-display text-3xl font-bold tracking-tight text-white sm:text-5xl text-balance leading-[1.12]">
+              Test Your Mastery Across Every Subject
+            </h1>
+            <p className="mt-3 max-w-xl text-sm sm:text-base text-slate-300 leading-relaxed">
+              Over 210 fact-checked questions in every subject—paired with animated question cards,
+              synthesized streak chimes, tactical lifelines, and ranked leaderboards.
+            </p>
+
+            {/* Subject Selector */}
+            <div className="mt-6">
+              <div className="mb-2 flex items-center justify-between">
+                <span className="text-xs font-semibold text-slate-400">Active Subject</span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    soundEngine.playClick();
+                    onOpenSubjects();
+                  }}
+                  className="text-xs font-medium text-amber-300 hover:text-amber-200"
+                >
+                  Browse All 8 Subjects
+                </button>
+              </div>
+              <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
+                <button
+                  type="button"
+                  onClick={() => {
+                    soundEngine.playClick();
+                    onSelectCategory('mixed');
+                  }}
+                  className={`flex items-center gap-2 rounded-xl border px-3 py-2.5 text-left text-xs font-medium transition-colors ${
+                    selectedCategory === 'mixed'
+                      ? 'border-amber-400/70 bg-amber-500/15 text-amber-200'
+                      : 'border-white/10 bg-[#0D1524] text-slate-300 hover:border-white/25'
+                  }`}
+                >
+                  <Sparkles className="h-4 w-4 shrink-0 text-amber-400" />
+                  <span className="truncate">All Subjects</span>
+                </button>
+
+                {CATEGORIES.map((cat) => {
+                  const active = selectedCategory === cat.id;
+                  return (
+                    <button
+                      key={cat.id}
+                      type="button"
+                      onClick={() => {
+                        soundEngine.playClick();
+                        onSelectCategory(cat.id);
+                      }}
+                      className={`flex items-center gap-2 rounded-xl border px-3 py-2.5 text-left text-xs font-medium transition-colors ${
+                        active
+                          ? 'border-amber-400/70 bg-amber-500/15 text-amber-200'
+                          : 'border-white/10 bg-[#0D1524] text-slate-300 hover:border-white/25'
+                      }`}
+                    >
+                      <span className={cat.accentTextClass}>
+                        <CategoryIcon categoryId={cat.id} className="h-4 w-4 shrink-0" />
+                      </span>
+                      <span className="truncate">{cat.title}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Game Mode Segmented Controls */}
+            <div className="mt-5 grid grid-cols-1 gap-4 sm:grid-cols-2">
+              <div>
+                <span className="mb-2 block text-xs font-semibold text-slate-400">Arena Mode</span>
+                <div className="grid grid-cols-2 gap-1.5 rounded-xl bg-[#0D1524] p-1 border border-white/10">
+                  {(Object.keys(MODE_CONFIG) as QuizMode[]).map((mKey) => (
+                    <button
+                      key={mKey}
+                      type="button"
+                      onClick={() => {
+                        soundEngine.playClick();
+                        setMode(mKey);
+                      }}
+                      className={`rounded-lg px-2.5 py-2 text-xs font-medium transition-colors whitespace-nowrap truncate ${
+                        mode === mKey
+                          ? 'bg-amber-500 text-slate-950 font-semibold'
+                          : 'text-slate-300 hover:text-white'
+                      }`}
+                    >
+                      {MODE_CONFIG[mKey].label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div>
+                <span className="mb-2 block text-xs font-semibold text-slate-400">Difficulty</span>
+                <div className="grid grid-cols-4 gap-1 rounded-xl bg-[#0D1524] p-1 border border-white/10">
+                  {(['all', 'easy', 'medium', 'hard'] as const).map((diff) => (
+                    <button
+                      key={diff}
+                      type="button"
+                      onClick={() => {
+                        soundEngine.playClick();
+                        setDifficultyFilter(diff);
+                      }}
+                      className={`rounded-lg px-2 py-2 text-xs font-medium capitalize transition-colors whitespace-nowrap ${
+                        difficultyFilter === diff
+                          ? 'bg-slate-700 text-white font-semibold'
+                          : 'text-slate-400 hover:text-white'
+                      }`}
+                    >
+                      {diff}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div className="mt-7 flex flex-wrap items-center justify-between gap-4 border-t border-white/10 pt-5">
+            <div className="text-xs text-slate-400">
+              <span className="font-semibold text-slate-200">{activeMeta.title}</span> ·{' '}
+              <span className="tabular-nums">{totalPoolCount} matching questions</span> ·{' '}
+              <span>{MODE_CONFIG[mode].detail}</span>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => {
+                soundEngine.playClick();
+                startRound();
+              }}
+              className="flex items-center gap-2 rounded-xl bg-amber-500 px-6 py-3 text-sm font-semibold text-slate-950 transition-all hover:bg-amber-400 active:scale-[0.98] whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-300"
+            >
+              <Play className="h-4 w-4 fill-current" />
+              Start Quiz
+            </button>
+          </div>
+        </div>
+
+        {/* Right Showcase Frame */}
+        <div className="relative overflow-hidden rounded-2xl border border-white/10 bg-[#121C2E] min-h-[320px] lg:col-span-5">
+          {!trophyError ? (
+            <img
+              src="/src/assets/images/arena_hero_trophy_1797165080650.jpg"
+              alt="Quizzora championship brass and sapphire trophy"
+              referrerPolicy="no-referrer"
+              onError={() => setTrophyError(true)}
+              className="h-full w-full object-cover lg:h-full"
+            />
+          ) : (
+            <div className="flex h-full w-full items-center justify-center bg-gradient-to-br from-[#0F1B2E] via-[#172642] to-[#0A111E] p-8">
+              <Trophy className="h-24 w-24 text-amber-400/80" />
+            </div>
+          )}
+
+          <div
+            aria-hidden="true"
+            className="absolute inset-0 bg-gradient-to-t from-[#0A111E] via-[#0A111E]/35 to-transparent"
+          />
+
+          <div className="absolute inset-x-0 bottom-0 p-6">
+            <p className="text-xs font-medium text-amber-300">Season Arena · Active Profile</p>
+            <p className="mt-1 font-display text-2xl font-bold text-white">{profile.name}</p>
+            <p className="mt-1 text-xs text-slate-300 tabular-nums">
+              {profile.totalGamesPlayed} rounds played · {profile.highestStreak}x best streak ·{' '}
+              {profile.lifetimeScore.toLocaleString()} total pts
+            </p>
+          </div>
+        </div>
+      </div>
+
+      {/* Full-width 4-Column Telemetry Strip */}
+      <div className="mt-6 grid grid-cols-2 gap-4 lg:grid-cols-4">
+        <div className="rounded-xl border border-white/10 bg-[#121C2E] p-5">
+          <p className="text-xs text-slate-400">Verified Question Bank</p>
+          <p className="mt-1.5 font-mono text-2xl font-bold text-white tabular-nums">
+            {ALL_QUESTIONS.length.toLocaleString()}
+          </p>
+        </div>
+        <div className="rounded-xl border border-white/10 bg-[#121C2E] p-5">
+          <p className="text-xs text-slate-400">Academic & Trivia Subjects</p>
+          <p className="mt-1.5 font-mono text-2xl font-bold text-amber-300 tabular-nums">
+            {CATEGORIES.length} Subjects (210+ ea)
+          </p>
+        </div>
+        <div className="rounded-xl border border-white/10 bg-[#121C2E] p-5">
+          <p className="text-xs text-slate-400">Your Accuracy Rate</p>
+          <p className="mt-1.5 font-mono text-2xl font-bold text-emerald-400 tabular-nums">
+            {profile.totalAnswered > 0
+              ? `${Math.round((profile.totalCorrect / profile.totalAnswered) * 100)}%`
+              : '0%'}
+          </p>
+        </div>
+        <div className="rounded-xl border border-white/10 bg-[#121C2E] p-5">
+          <p className="text-xs text-slate-400">Lifetime Score</p>
+          <p className="mt-1.5 font-mono text-2xl font-bold text-sky-300 tabular-nums">
+            {profile.lifetimeScore.toLocaleString()}
+          </p>
+        </div>
+      </div>
+    </section>
+  );
+}
