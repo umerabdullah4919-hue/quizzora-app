@@ -1,0 +1,6 @@
+{
+  "name": "Quizzora",
+  "description": "Animated multi-category quiz arena with 1,680+ verified questions across 8 subjects, synthesized sound effects, and competitive leaderboards.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
